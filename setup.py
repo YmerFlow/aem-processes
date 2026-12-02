@@ -30,7 +30,7 @@ setup(
         'all': [
             "emeraldprocessing @ git+https://github.com/YmerFlow/emerald-processing-em.git",
             "simpeg @ git+https://github.com/YmerFlow/simpeg.git@ymerflow-master",
-            "emerald-monitor @ git+https://github.com/YmerFlow/emerald-monitor",
+            "meerkat-monitor>=0.2",
             "ymerflow-processing @ git+https://github.com/YmerFlow/ymerflow-processing.git@api-cleanup",
         ]
     },
