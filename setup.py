@@ -31,7 +31,7 @@ setup(
             "emeraldprocessing @ git+https://github.com/YmerFlow/emerald-processing-em.git",
             "simpeg @ git+https://github.com/YmerFlow/simpeg.git@ymerflow-master",
             "emerald-monitor @ git+https://github.com/YmerFlow/emerald-monitor",
-            "ymerflow-processing @ git+https://github.com/YmerFlow/ymerflow-processing.git@main",
+            "ymerflow-processing @ git+https://github.com/YmerFlow/ymerflow-processing.git@api-cleanup",
         ]
     },
     entry_points={
