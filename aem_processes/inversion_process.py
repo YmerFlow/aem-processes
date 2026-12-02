@@ -15,9 +15,9 @@ import swaggerspect.validate
 import copy
 
 try:
-    import emerald_monitor
+    import meerkat_monitor
 except ImportError:
-    emerald_monitor = None
+    meerkat_monitor = None
 
 class Inversion:
     """Run 3D electromagnetic inversions (TEM data)."""
@@ -144,8 +144,8 @@ class Inversion:
                 # Run inversion with resource monitoring
                 print("Running inversion...")
 
-                if emerald_monitor is not None:
-                    with emerald_monitor.resource_monitor() as monitor:
+                if meerkat_monitor is not None:
+                    with meerkat_monitor.resource_monitor() as monitor:
                         monitor.start_logging()
                         try:
                             inversion.invert()
