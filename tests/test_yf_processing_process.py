@@ -133,16 +133,22 @@ SAMPLE = {"number": 1.5, "integer": 2, "string": "x", "boolean": True, "array": 
 @pytest.mark.parametrize("process", [YFProcessTEM, YFQCTEM])
 def test_every_field_accepts_a_value_of_each_type_it_declares(process):
     """A field the platform's form cannot fill, or that rejects what it says it
-    takes, cannot be entered at all. The scalar-or-per-channel fields are the
-    ones at risk: swaggerspect adds an "object" type beside their anyOf."""
+    takes, cannot be entered at all. An enum field declares a type but accepts
+    only its listed values, so it is filled from the enum; every other field is
+    filled with a sample of each type it declares."""
     import jsonschema
 
     refused = []
     for step, arguments in step_forms(process):
         for name, field in arguments.get("properties", {}).items():
-            declared = [m.get("type") for m in field["anyOf"]] if "anyOf" in field else [field.get("type")]
-            for json_type in declared:
-                if json_type is None or not jsonschema.Draft7Validator(field).is_valid(SAMPLE[json_type]):
+            if "enum" in field:
+                declared = [(field.get("type"), field["enum"][0])]
+            elif "anyOf" in field:
+                declared = [(m.get("type"), SAMPLE.get(m.get("type"))) for m in field["anyOf"]]
+            else:
+                declared = [(field.get("type"), SAMPLE.get(field.get("type")))]
+            for json_type, sample in declared:
+                if json_type is None or not jsonschema.Draft7Validator(field).is_valid(sample):
                     refused.append(f"{step}.{name} ({json_type})")
     assert not refused, refused
 
@@ -342,12 +348,12 @@ def test_each_save_point_holds_the_state_before_its_own_edit(imported, tmp_path)
     assert processed.sum() == processed.size - 1
 
 
-def test_the_sink_leaves_the_run_dataset_as_it_was(imported, tmp_path):
-    """The sink must not modify the dataset, which the rest of the run uses: it
-    writes a shallow copy, so no apply_idx column, no renaming and no changed
+def test_write_output_leaves_the_run_dataset_as_it_was(imported, tmp_path):
+    """write_output must not modify the dataset, which the rest of the run uses:
+    it writes a shallow copy, so no apply_idx column, no renaming and no changed
     values land on the run's own dataset."""
     from ymerflow_processing.dataset import load
-    from aem_processes.yf_processing_process import _save_point_sink
+    from aem_processes.yf_processing_process import _save_point_writer
 
     source = dataset_dir(imported)
     dataset = load(f"{source}/root.xyz", f"{source}/root.gex")
@@ -357,10 +363,9 @@ def test_the_sink_leaves_the_run_dataset_as_it_was(imported, tmp_path):
     before_values = {key: frame.values.copy() for key, frame in xyz.layer_data.items()}
     before_info = dict(xyz.model_info)
 
-    outputs = {}
-    _save_point_sink(storage(tmp_path, "process"), outputs)("snapshot", dataset)
+    url = _save_point_writer(storage(tmp_path, "process"))("snapshot", dataset)
 
-    assert "snapshot" in outputs
+    assert url  # the runner records this on the report
     assert "apply_idx" not in xyz.flightlines.columns
     assert list(xyz.flightlines.columns) == before_flightlines
     assert {key: list(frame.columns) for key, frame in xyz.layer_data.items()} == before_layers
@@ -415,13 +420,13 @@ def test_a_save_point_diff_in_storage_is_fetched_and_recorded_by_url(imported, t
     assert [e["params"].get("diff") for e in history if e["step"] == SAVE_POINT] == [url]
 
 
-def test_a_runner_without_a_sink_runs_a_plain_pipeline_as_before(imported, tmp_path, monkeypatch):
-    """An environment whose ymerflow-processing predates the sink gets no sink,
-    and a pipeline without save points runs exactly as it did before."""
+def test_a_runner_without_write_output_runs_a_plain_pipeline_as_before(imported, tmp_path, monkeypatch):
+    """An environment whose ymerflow-processing predates save points gets no
+    write_output, and a pipeline without save points runs exactly as before."""
     import ymerflow_processing.pipeline as yfp
 
     class OldRunner(yfp.ProcessingRunner):
-        def __init__(self, pipeline, steps=None, inventory=True):  # no sink parameter
+        def __init__(self, pipeline, steps=None, inventory=True):  # no write_output parameter
             super().__init__(pipeline, steps, inventory)
 
     monkeypatch.setattr(yfp, "ProcessingRunner", OldRunner)
