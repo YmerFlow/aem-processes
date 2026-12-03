@@ -4,7 +4,7 @@ from setuptools import setup, find_packages
 
 setup(
     name="aem-processes",
-    version="0.1.0",
+    version="0.1.1",
     description="AEM (Airborne Electromagnetic) process type implementations for YmerFlow",
     packages=find_packages(),
     install_requires=[
@@ -18,7 +18,7 @@ setup(
         "msgpack-numpy",
         "python-slugify",
         "pyyaml",
-        "swaggerspect>=0.1.6",
+        "swaggerspect>=0.1.9",
         "utm",  # Required by SimPEG
         "scipy",     # Interpolation for gridding (scipy methods)
         "pyinterp==2025.11.0",  # Parallel 3-D interpolation; last release requiring Boost >= 1.79 (Trixie has 1.83)
@@ -31,7 +31,7 @@ setup(
             "emeraldprocessing @ git+https://github.com/YmerFlow/emerald-processing-em.git",
             "simpeg @ git+https://github.com/YmerFlow/simpeg.git@ymerflow-master",
             "meerkat-monitor>=0.2",
-            "ymerflow-processing @ git+https://github.com/YmerFlow/ymerflow-processing.git@api-cleanup",
+            "ymerflow-processing @ git+https://github.com/YmerFlow/ymerflow-processing.git@v0.4.3",
         ]
     },
     entry_points={
