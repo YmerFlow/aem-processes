@@ -309,6 +309,37 @@ class DatasetWriter:
         self._write_json_atomic(f"{d}/{fline_str}.index.json", marker)
         return files.get(self.msgpack_mime)
 
+    # ── gridded (overlapping, rootless) write ──────────────────────────────────
+    def write_gridded(self, cells):
+        """Write a ROOTLESS gridded dataset: one part per cell + a complete
+        ``info.json``, no root.
+
+        ``cells`` is an iterable of ``(slug, cell_xyz, gridding)`` — ``slug`` the
+        cell's part name (e.g. ``cell_3_-1``), ``cell_xyz`` that cell's soundings,
+        ``gridding`` a ``{"bbox": [x0, y0, x1, y1], "margin": d}`` block. Each cell is
+        written in the usual per-part formats (:meth:`write_part`) and its part entry
+        is extended from ``{files: {...}}`` to ``{files: {...}, gridding: {...}}`` — a
+        pure split↔join contract that the generic manifest carries through as a plain
+        leaf (grid-split.md decision 1).
+
+        The resulting ``info.json`` has an EMPTY top-level ``files`` map (rootless —
+        the overlapping cells have no valid naive whole-survey merge; the blend-join
+        of plan 08 produces a whole) and a ``parts`` map of every cell. Grid-split is
+        a whole-survey (non-fan-out) process, so it writes this canonical manifest
+        itself; the backend records it by the ordinary whole-run output scan
+        (``_create_outputs``) with no per-part fragment markers involved.
+
+        Returns the dataset id.
+        """
+        parts = {}
+        for slug, cell_xyz, gridding in cells:
+            files = self.write_part(slug, cell_xyz)
+            parts[slug] = {"files": files, "gridding": gridding}
+        if not parts:
+            raise ValueError("write_gridded got no cells to write")
+        self.write_info({}, parts)  # files={} → rootless, parts-only
+        return self.dataset_id
+
     def _write_json_atomic(self, url, obj):
         """Write JSON to ``url`` as a SINGLE direct write (no temp+rename).
 
