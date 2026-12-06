@@ -18,6 +18,23 @@ import slugify
 from libaarhusxyz.normalizer import default_name_mapper
 from .stats import compute_xyz_stats, STATS_MIME
 
+# Namespace for deterministic (uuid5) output-dataset ids in fan-out / fragment mode.
+# A fragmentable version fans out into one pod call per input part; every call that
+# contributes a part to the SAME output dataset must agree on that dataset's id so
+# all their parts land in one `datasets/{id}/` dir and the backend merges their
+# markers into one info.json (see docs/plans/parallelization/03-...). The id is
+# therefore derived deterministically from (process_id, version, output name) — the
+# tuple shared by all fragments of one output — rather than minted randomly per call,
+# so the process (not the backend) still owns dataset identity with no coordination.
+# A real, generated namespace UUID (CLAUDE.md rule 10), used exactly like uuid.NAMESPACE_DNS.
+_FRAGMENT_DATASET_NS = uuid.UUID("5df2589f-c27c-4084-b863-a03abd7a7dfd")
+
+
+def fragment_dataset_id(process_id, process_version, dataset_name):
+    """The deterministic output-dataset id shared by every fragment of one output."""
+    return str(uuid.uuid5(_FRAGMENT_DATASET_NS,
+                          f"{process_id}/{process_version}/{dataset_name}"))
+
 # The layer tables that place layers in depth, in libaarhusxyz names. A
 # resistivity model has them; AEM data has layer tables (gates, STDs, InUse
 # flags) but none of these, so it cannot be exported in 3D.
@@ -37,7 +54,7 @@ class DatasetWriter:
     """
 
     def __init__(self, xyz, gex, dataset_name, process_id, process_version,
-                 storage_base, storage_kwargs, extra_files=None):
+                 storage_base, storage_kwargs, extra_files=None, dataset_id=None):
         """
         Args:
             xyz: libaarhusxyz.XYZ instance (normalized before calling).
@@ -49,13 +66,17 @@ class DatasetWriter:
             storage_kwargs: fsspec storage arguments.
             extra_files: Optional {mime_type: (filename, text)} written beside
                 the dataset and listed in its info.json, e.g. a run report.
+            dataset_id: Optional explicit dataset id. Defaults to a fresh uuid4
+                (the whole-dataset case). Fan-out passes a deterministic id
+                (fragment_dataset_id) so every fragment of one output writes into
+                the same dataset dir.
         """
         self.xyz = xyz
         self.gex = gex
         self.dataset_name = dataset_name
         self.storage_kwargs = storage_kwargs
         self.extra_files = extra_files or {}
-        self.dataset_id = str(uuid.uuid4())
+        self.dataset_id = dataset_id or str(uuid.uuid4())
         self.prefix = (
             f"{storage_base}/processes/{process_id}/{process_version}"
             f"/datasets/{self.dataset_id}")
@@ -245,14 +266,87 @@ class DatasetWriter:
         with self._open(url) as f:
             json.dump(info, f, indent=2)
 
+    # ── per-part fragment write + marker (fan-out) ─────────────────────────────
+    def write_part_fragment(self, fline_str, extra_files=None):
+        """Write ONE part of this output and its atomic ``index.json`` marker.
+
+        The fan-out counterpart of :meth:`write`. ``self.xyz`` is the single
+        part's data (the pod ran the process on one input part); this writes that
+        part's ``parts/<slug>.*`` files and, LAST and ATOMICALLY, the per-part
+        ``parts/<slug>.index.json`` marker. It writes **no root** — the output is
+        rootless; the backend merges the markers of all fragments into the
+        dataset's canonical ``info.json`` (see
+        docs/plans/parallelization/architecture/version-fragments.md "Output
+        layout and assembly").
+
+        The marker carries this dataset's metadata scalars (``id``, ``mime_type``,
+        ``dataset_name`` — written by the process, identical across all fragments
+        of one output) and exactly this part's ``files`` entry; the backend copies
+        them verbatim and knows nothing process-specific. ``extra_files`` (e.g. a
+        per-part run report) are written beside the part and folded into its files.
+
+        Returns the part's primary (msgpack) data-file URL.
+        """
+        files = self.write_part(fline_str, self.xyz)
+
+        d = f"{self.prefix}/parts"
+        for mime_type, (filename, text) in (extra_files or {}).items():
+            url = f"{d}/{fline_str}.{filename}"
+            print(f"Writing {filename} to: {url}")
+            with self._open(url) as f:
+                f.write(text)
+            files[mime_type] = url
+
+        marker = {
+            "id": self.dataset_id,
+            "mime_type": self.msgpack_mime,
+            "dataset_name": self.dataset_name,
+            "parts": {fline_str: {"files": files}},
+        }
+        # The commit marker for this part: written LAST (after every part file is
+        # durably written) and ATOMICALLY (temp-then-rename), so a crash can only
+        # ever drop it, never leave a half-written one the backend would merge.
+        self._write_json_atomic(f"{d}/{fline_str}.index.json", marker)
+        return files.get(self.msgpack_mime)
+
+    def _write_json_atomic(self, url, obj):
+        """Write JSON to ``url`` as a SINGLE direct write (no temp+rename).
+
+        On an object store a single ``PutObject`` is already atomic — the object is
+        invisible until fully written, so a crash leaves the marker absent (→ the
+        backend derives the fragment FAILED), never partial. A temp-then-``fs.mv`` is
+        both unnecessary AND forbidden here: ``mv`` is copy(HeadObject+CopyObject)
+        +delete, but the pod's storage credential is write-scoped (PutObject only —
+        it reads inputs through the backend HTTP proxy, not S3), so copy/head 403s.
+        Markers are tiny → single-part upload → atomic. See
+        docs/plans/parallelization/architecture/fragment-store.md
+        ("Why not move-at-commit").
+        """
+        with self._open(url) as f:
+            json.dump(obj, f, indent=2)
+
 
 def write_dataset(xyz, gex, dataset_name, process_id, process_version,
-                  storage_base, storage_kwargs, extra_files=None):
+                  storage_base, storage_kwargs, extra_files=None, part=None):
     """Write a dataset to storage with all supported formats and flight line
     parts. Thin wrapper over DatasetWriter; returns the dataset id (UUID str).
 
     The xyz object must be normalized before calling this function.
+
+    When ``part`` is given (a part slug, the fan-out case), ``xyz`` is that one
+    part's data and this writes only ``parts/<slug>.*`` + its atomic marker, with
+    **no root** — using the deterministic :func:`fragment_dataset_id` so every
+    fragment of this output (same ``dataset_name``) shares one dataset dir. When
+    ``part`` is None (the whole-dataset case) this is unchanged: root + every part
+    + a complete ``info.json``, under a fresh random id.
     """
+    if part is not None:
+        writer = DatasetWriter(
+            xyz, gex, dataset_name, process_id, process_version,
+            storage_base, storage_kwargs,
+            dataset_id=fragment_dataset_id(process_id, process_version, dataset_name))
+        writer.write_part_fragment(part, extra_files=extra_files)
+        return writer.dataset_id
     return DatasetWriter(
         xyz, gex, dataset_name, process_id, process_version,
         storage_base, storage_kwargs, extra_files).write()

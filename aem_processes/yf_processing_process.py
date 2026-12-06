@@ -101,12 +101,22 @@ def _local_files(input_data, storage_kwargs):
     The library reads two files and never touches storage, so they are fetched
     here. A dataset written before the text forms existed is converted from its
     msgpack.
+
+    ``input_data`` is either the dataset's root data file (whole-dataset case; its
+    sibling ``info.json`` names the root's text XYZ+GEX, preferred) or a single
+    part's data file (the fan-out case, after the coordinator narrowed the input
+    to this fragment's part). A part dir has no sibling ``info.json`` and no
+    separate GEX text file, so that case falls through to the msgpack path, which
+    recovers both XYZ and GEX from the part's msgpack itself.
     """
     prefix = input_data.rsplit("/", 1)[0]
-    with fsspec.open(f"{prefix}/info.json", "r", **storage_kwargs) as f:
-        info = json.load(f)
-    files = info.get("files", {})
-    name = info.get("dataset_name")
+    try:
+        with fsspec.open(f"{prefix}/info.json", "r", **storage_kwargs) as f:
+            info = json.load(f)
+        files = info.get("files", {})
+        name = info.get("dataset_name")
+    except FileNotFoundError:
+        files, name = {}, None
 
     if XYZ_MIME in files and GEX_MIME in files:
         with localize_urls({"xyz": files[XYZ_MIME], "gex": files[GEX_MIME]}, storage_kwargs) as local:
@@ -303,7 +313,7 @@ def _as_written(xyz):
     return copy
 
 
-def _save_point_writer(storage_context):
+def _save_point_writer(storage_context, part=None):
     """A ``write_output(name, dataset) -> url`` that writes a save point as a dataset.
 
     The library's ``save_intermediate_and_apply_diff`` step returns its snapshot
@@ -313,6 +323,10 @@ def _save_point_writer(storage_context):
     plot editor opens — and returns its root URL for the runner to record on the
     run report. The write goes through :func:`_as_written`, a shallow copy, so
     the dataset the run goes on to use is left exactly as it was.
+
+    In fan-out (``part`` set — this run processes one input part), the save point
+    is written as that one part of a rootless dataset, and the returned URL is the
+    part's data file.
     """
     process_id = storage_context["process_id"]
     process_version = storage_context["version"]
@@ -329,9 +343,11 @@ def _save_point_writer(storage_context):
             process_version,
             storage_base,
             storage_kwargs,
+            part=part,
         )
+        leaf = f"parts/{part}.msgpack" if part is not None else "root.msgpack"
         return (f"{storage_base}/processes/{process_id}/{process_version}"
-                f"/datasets/{dataset_id}/root.msgpack")
+                f"/datasets/{dataset_id}/{leaf}")
 
     return write_output
 
@@ -346,6 +362,13 @@ class _PipelineProcess:
     output_name = ""  # name of the output dataset
     title = ""
     description = ""
+    # Fan-out capability (docs/plans/parallelization/03), surfaced to the backend
+    # coordinator via schema()'s "x-fragmentable". Default "whole" (today's
+    # behaviour: one run on the whole dataset, writing a root); a subclass whose
+    # work maps cleanly per flightline sets "per_part" and the coordinator fans the
+    # version out into one run() per input part. An input with no parts (a single-
+    # flightline / line-less dataset) still yields one whole run, with no special case.
+    fragmentable = "whole"
 
     @classmethod
     def schema(cls):
@@ -371,6 +394,9 @@ class _PipelineProcess:
             "description": cls.description,
             "properties": properties,
             "required": ["input_data", "steps"],
+            # Surfaced to the backend coordinator (via the baked process_schemas.json
+            # → environment.process_types) so it knows to fan this type out per part.
+            "x-fragmentable": cls.fragmentable,
         }
 
     @classmethod
@@ -384,6 +410,13 @@ class _PipelineProcess:
         process_version = storage_context["version"]
         storage_base = storage_context["storage_base"]
         storage_kwargs = storage_context["storage_kwargs"]
+
+        # Fan-out: the coordinator injects `part_path` (e.g. "parts/L050") and has
+        # already narrowed `input_data` to this one part's data file. `part` is the
+        # part slug; when None (whole-dataset / degenerate run) every output is
+        # written whole with a root, exactly as before. See the plan (03).
+        part_path = storage_context.get("part_path")
+        part = part_path.split("/", 1)[1] if part_path and part_path != "root" and "/" in part_path else None
 
         input_data = kwargs.get("input_data")
         steps = kwargs.get("steps") or []
@@ -418,11 +451,14 @@ class _PipelineProcess:
             # Hand the runner a write_output only when its signature takes one. An
             # older library without save points then runs exactly as before, and
             # the QC runner, which writes no save points, needs none either.
-            extra = ({"write_output": _save_point_writer(storage_context)}
+            extra = ({"write_output": _save_point_writer(storage_context, part=part)}
                      if "write_output" in inspect.signature(runner_cls).parameters else {})
             runner = runner_cls(pipeline, steps_registry, **extra)
             with _local_files(input_data, storage_kwargs) as (xyz_path, gex_path, dataset_name):
                 dataset = load(xyz_path, gex_path)
+            # A part input carries no sibling info.json, so its name is unknown;
+            # fall back to the part slug for the run report's identity.
+            dataset_name = dataset_name or part
             report = yfp.RunReport(pipeline=pipeline.document,
                                    identity=label or dataset_name,
                                    identity_source="label" if label else "dataset",
@@ -451,9 +487,11 @@ class _PipelineProcess:
             storage_base,
             storage_kwargs,
             extra_files={REPORT_MIME: ("report.json", report_json)},
+            part=part,
         )
+        leaf = f"parts/{part}.msgpack" if part is not None else "root.msgpack"
         outputs[cls.output_name] = (
-            f"{storage_base}/processes/{process_id}/{process_version}/datasets/{dataset_id}/root.msgpack"
+            f"{storage_base}/processes/{process_id}/{process_version}/datasets/{dataset_id}/{leaf}"
         )
         print(f"{cls.title} complete")
         return {"status": "success", "outputs": outputs}
@@ -467,6 +505,10 @@ class YFProcessTEM(_PipelineProcess):
     runner = "ProcessingRunner"
     bundled = "standard-processing"
     output_name = "processed_data"
+    # The first fragmentable vehicle (plan 03, decision 3): processing maps cleanly
+    # per flightline, so a multi-line survey fans out into one run() per line and
+    # produces a rootless dataset; a single-line/line-less input runs whole as before.
+    fragmentable = "per_part"
     title = "Process TEM (ymerflow-processing)"
     description = ("Apply a ymerflow-processing pipeline to an AEM dataset: corrections, a noise "
                    "model, uncertainties, culling and averaging. Opens with the standard "
