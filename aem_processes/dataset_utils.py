@@ -35,6 +35,19 @@ def fragment_dataset_id(process_id, process_version, dataset_name):
     return str(uuid.uuid5(_FRAGMENT_DATASET_NS,
                           f"{process_id}/{process_version}/{dataset_name}"))
 
+# The distinct main mime type for an xyz DIFF (a sparse in-use edit set), the third
+# sibling of the two dataset msgpack mimes assigned below (…-model-msgpack /
+# …-data-msgpack). Introduced by subplan 09 so a manual-edit "parts dataset" — one diff
+# part per edited flightline — has its OWN mime, separate from models and data (the old
+# `application/x-geophysics-xyz-model` url-media-type conflated diff and model, so a
+# dataset selector could not tell an edit dataset apart from a resistivity model). The
+# edit dataset's `info.json` carries this as its top-level `mime_type` and keys each part's
+# `files` map by it, so per-fragment narrowing picks the right file. See
+# docs/plans/parallelization/09-manual-edits-as-parts.md (decision 5). The edit dataset is
+# assembled by the backend construction endpoint, not written here; this is its canonical
+# declaration beside the family it belongs to.
+XYZ_DIFF_MIME = "application/x-aarhusxyz-diff-msgpack"
+
 # The layer tables that place layers in depth, in libaarhusxyz names. A
 # resistivity model has them; AEM data has layer tables (gates, STDs, InUse
 # flags) but none of these, so it cannot be exported in 3D.
