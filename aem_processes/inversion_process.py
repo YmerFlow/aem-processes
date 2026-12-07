@@ -22,6 +22,19 @@ except ImportError:
 class Inversion:
     """Run 3D electromagnetic inversions (TEM data)."""
 
+    # Fan-out capability (docs/plans/parallelization/03 + 08). "per_part" makes the
+    # coordinator fan a version out into one run() per input part: fed a GRIDDED input
+    # (grid-split's overlapping cells, plan 07) it runs one fragment per cell — the
+    # spatially-constrained inversion (SCI) flow, cells run in parallel (04) and reused
+    # per-cell on re-run (05); fed a line-partitioned input it runs one per flightline;
+    # fed a single-flightline / line-less (rooted, part-less) input it runs once, whole,
+    # writing a root exactly as before. Split/merge are OPAQUE to the inversion type
+    # (SCI vs LCI etc.): fragmentation only repartitions the soundings, it never branches
+    # on what the inversion computes (plan 08 decision 5). There is NO new inversion
+    # mechanic here — this is purely the generic parts-mode capability whose parts happen
+    # to be cells instead of flightlines.
+    fragmentable = "per_part"
+
     @classmethod
     def system_schema(cls):
         return swaggerspect.swagger_to_json_schema(
@@ -57,7 +70,10 @@ class Inversion:
                     "description": "Save intermediate models and synthetic data for every inversion iteration"
                 }
             },
-            "required": ["input_data", "system"]
+            "required": ["input_data", "system"],
+            # Surfaced to the backend coordinator so it fans this type out per input
+            # part (plan 03/08). See the ``fragmentable`` class attribute above.
+            "x-fragmentable": cls.fragmentable,
         }
 
     @classmethod
@@ -82,10 +98,48 @@ class Inversion:
         storage_base = storage_context['storage_base']
         storage_kwargs = storage_context['storage_kwargs']
 
+        # Fan-out (plan 03/08): the coordinator injects `part_path` (e.g.
+        # "parts/cell_3_-1") and has already narrowed `input_data` to this one
+        # part's data file. `part` is the part slug; when None (whole-dataset /
+        # degenerate run) every output is written whole with a root, exactly as
+        # before. Mirrors yf_processing_process's derivation.
+        part_path = storage_context.get("part_path")
+        part = (part_path.split("/", 1)[1]
+                if part_path and part_path != "root" and "/" in part_path else None)
+
         # Get input dataset URL
         input_data_url = kwargs.get('input_data')
         if not input_data_url:
             raise ValueError("input_data is required")
+
+        # If this fragment's input part is a grid cell (plan 07), carry its
+        # `gridding` block ({bbox, margin}) through to this cell's model output
+        # part, so blend-join can detect gridded input and compute blend weights
+        # (plan 08). The narrowed input_data is <datasetdir>/parts/<slug>.msgpack;
+        # the cell's gridding lives in the input dataset's sibling info.json
+        # manifest at <datasetdir>/info.json. Absent (line-partitioned input) → the
+        # part simply has no gridding and downstream join concatenates (plan 06).
+        # (line_id, xdist) — the join match key — needs NO handling here: it is a
+        # plain flightlines column carried verbatim through the inversion
+        # (libaarhusxyz `unfilter` deep-copies the full input flightlines into every
+        # model/synthetic output, and `normalize` recomputes xdist only when absent),
+        # so a sounding duplicated across cells keeps the identical pair in each.
+        gridding = None
+        if part is not None:
+            parts_dir = input_data_url.rsplit("/", 1)[0]
+            dataset_dir = parts_dir.rsplit("/", 1)[0]
+            manifest_url = f"{dataset_dir}/info.json"
+            try:
+                with fsspec.open(manifest_url, "r", **storage_kwargs) as f:
+                    in_manifest = json.load(f)
+                gridding = (((in_manifest.get("parts") or {}).get(part) or {})
+                            .get("gridding"))
+            except FileNotFoundError:
+                # A part input without a sibling manifest (not expected in the
+                # gridded SCI flow) — nothing to carry; join will concatenate.
+                gridding = None
+            if gridding is not None:
+                print(f"Carrying cell gridding through to model output: {gridding}")
 
         # Get system configuration
         system_config = kwargs.get('system', {})
@@ -176,6 +230,11 @@ class Inversion:
                     if dataset is not None:
                         dataset.normalize(naming_standard="alc")
 
+                # In fan-out the outputs are written as this ONE part (+ its atomic
+                # marker carrying the cell gridding), no root; whole-dataset runs
+                # write a root as before. The primary data-file URL leaf follows suit.
+                leaf = f"parts/{part}.msgpack" if part is not None else "root.msgpack"
+
                 # Write main datasets
                 for name, dataset in datasets.items():
                     if dataset is not None:
@@ -187,9 +246,11 @@ class Inversion:
                             process_id,
                             process_version,
                             storage_base,
-                            storage_kwargs
+                            storage_kwargs,
+                            part=part,
+                            gridding=gridding,
                         )
-                        outputs[name] = f"{storage_base}/processes/{process_id}/{process_version}/datasets/{dataset_id}/root.msgpack"
+                        outputs[name] = f"{storage_base}/processes/{process_id}/{process_version}/datasets/{dataset_id}/{leaf}"
 
                 # Write iteration datasets if save_iterations was enabled
                 for iter_data in iteration_datasets:
@@ -205,9 +266,11 @@ class Inversion:
                         process_id,
                         process_version,
                         storage_base,
-                        storage_kwargs
+                        storage_kwargs,
+                        part=part,
+                        gridding=gridding,
                     )
-                    outputs[model_name] = f"{storage_base}/processes/{process_id}/{process_version}/datasets/{model_id}/root.msgpack"
+                    outputs[model_name] = f"{storage_base}/processes/{process_id}/{process_version}/datasets/{model_id}/{leaf}"
 
                     # Write synthetic
                     synthetic_name = f"intermediate_{iter_num}_synthetic"
@@ -219,13 +282,18 @@ class Inversion:
                         process_id,
                         process_version,
                         storage_base,
-                        storage_kwargs
+                        storage_kwargs,
+                        part=part,
+                        gridding=gridding,
                     )
-                    outputs[synthetic_name] = f"{storage_base}/processes/{process_id}/{process_version}/datasets/{synthetic_id}/root.msgpack"
+                    outputs[synthetic_name] = f"{storage_base}/processes/{process_id}/{process_version}/datasets/{synthetic_id}/{leaf}"
 
-                # Write monitor info if available
+                # Write monitor info if available. In fan-out, suffix the file with
+                # the cell slug so parallel cell fragments (04) each write their own
+                # monitoring CSV instead of clobbering one shared key.
                 if monitor_info is not None:
-                    monitor_url = f"{storage_base}/processes/{process_id}/monitor_info.csv"
+                    monitor_leaf = f"monitor_info_{part}.csv" if part is not None else "monitor_info.csv"
+                    monitor_url = f"{storage_base}/processes/{process_id}/{monitor_leaf}"
                     print(f"Writing resource monitoring data to: {monitor_url}")
                     with fsspec.open(monitor_url, 'w', **storage_kwargs) as f:
                         monitor_info.to_csv(f)

@@ -267,7 +267,7 @@ class DatasetWriter:
             json.dump(info, f, indent=2)
 
     # ── per-part fragment write + marker (fan-out) ─────────────────────────────
-    def write_part_fragment(self, fline_str, extra_files=None):
+    def write_part_fragment(self, fline_str, extra_files=None, gridding=None):
         """Write ONE part of this output and its atomic ``index.json`` marker.
 
         The fan-out counterpart of :meth:`write`. ``self.xyz`` is the single
@@ -285,6 +285,16 @@ class DatasetWriter:
         them verbatim and knows nothing process-specific. ``extra_files`` (e.g. a
         per-part run report) are written beside the part and folded into its files.
 
+        ``gridding`` (plan 08): when the input part carried a ``gridding`` block
+        (a grid cell — ``{"bbox": [x0,y0,x1,y1], "margin": d}``), a fragmentable
+        process (fragmentable inversion) passes it through here so it rides into
+        the part entry exactly as :meth:`write_gridded` records it. The generic
+        backend marker-merge copies the whole part entry verbatim, so the output
+        dataset's ``info.json`` parts carry ``gridding`` too — the self-describing
+        signal blend-join reads to detect gridded input and to compute its
+        separable-bilinear blend weights (join.md). Absent (line-partitioned
+        input) → no ``gridding`` key → downstream join concatenates (plan 06).
+
         Returns the part's primary (msgpack) data-file URL.
         """
         files = self.write_part(fline_str, self.xyz)
@@ -297,11 +307,14 @@ class DatasetWriter:
                 f.write(text)
             files[mime_type] = url
 
+        part_entry = {"files": files}
+        if gridding is not None:
+            part_entry["gridding"] = gridding
         marker = {
             "id": self.dataset_id,
             "mime_type": self.msgpack_mime,
             "dataset_name": self.dataset_name,
-            "parts": {fline_str: {"files": files}},
+            "parts": {fline_str: part_entry},
         }
         # The commit marker for this part: written LAST (after every part file is
         # durably written) and ATOMICALLY (temp-then-rename), so a crash can only
@@ -358,7 +371,8 @@ class DatasetWriter:
 
 
 def write_dataset(xyz, gex, dataset_name, process_id, process_version,
-                  storage_base, storage_kwargs, extra_files=None, part=None):
+                  storage_base, storage_kwargs, extra_files=None, part=None,
+                  gridding=None):
     """Write a dataset to storage with all supported formats and flight line
     parts. Thin wrapper over DatasetWriter; returns the dataset id (UUID str).
 
@@ -370,13 +384,18 @@ def write_dataset(xyz, gex, dataset_name, process_id, process_version,
     fragment of this output (same ``dataset_name``) shares one dataset dir. When
     ``part`` is None (the whole-dataset case) this is unchanged: root + every part
     + a complete ``info.json``, under a fresh random id.
+
+    ``gridding`` (plan 08, fan-out only): the input cell part's ``gridding`` block
+    to carry through into this output part's marker, so blend-join can read it from
+    the output manifest (see :meth:`DatasetWriter.write_part_fragment`). None for a
+    line-partitioned (non-gridded) input.
     """
     if part is not None:
         writer = DatasetWriter(
             xyz, gex, dataset_name, process_id, process_version,
             storage_base, storage_kwargs,
             dataset_id=fragment_dataset_id(process_id, process_version, dataset_name))
-        writer.write_part_fragment(part, extra_files=extra_files)
+        writer.write_part_fragment(part, extra_files=extra_files, gridding=gridding)
         return writer.dataset_id
     return DatasetWriter(
         xyz, gex, dataset_name, process_id, process_version,
