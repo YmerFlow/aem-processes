@@ -22,8 +22,9 @@ the manifest alone — plan 08 decision 1):
   grid cells (each carrying a ``gridding`` block from grid-split, plan 07): a sounding
   in a cell overlap was inverted once per cell, so ``join`` reconciles the duplicates
   — matched by ``(line_id, xdist)`` — into one whole survey by a separable-bilinear,
-  NaN-renormalised, **log-linear** weighted average, then re-partitions by flightline
-  via the ordinary ``DatasetWriter.write()``. Same output shape as the concat path.
+  NaN-renormalised, **signed-log-magnitude geometric mean**, then re-partitions by
+  flightline via the ordinary ``DatasetWriter.write()``. Same output shape as the
+  concat path.
 
 ``join`` is a **whole-survey process** — it reads all parts — so it is **not
 fragmentable** (``x-fragmentable: "whole"``): the coordinator runs it as one
@@ -78,29 +79,42 @@ def _axis_weight(coord, lo, hi, d):
     return np.clip(np.minimum(left, right), 0.0, 1.0)
 
 
-def _finalize(W, WV, WLOGV, CNT, NONPOS):
+def _finalize(WNZ, WLOGABS, POS, NEG, ZERO):
     """Reduce accumulators to the blended value per output row/cell (join.md).
 
-    Where there is ≥1 finite contributor and **all** of them are strictly positive,
-    the result is the **log-linear** weighted average ``exp(Σ w·log v / Σ w)`` — a
-    linear interpolation in log space, the right space for geophysical quantities
-    spanning orders of magnitude (resistivity, dbdt). Where a finite contributor is
-    non-positive (``log`` undefined — a measured elevation, a signed misfit, a zero
-    count, …) the result falls back to the **linear** weighted average ``Σ w·v / Σ w``
-    over the finite contributors, so such columns — identical across cells — still pass
-    through unchanged (a weighted mean of equal values is that value). With no finite
-    contributor at all the result is ``NaN``. Dividing by the accumulated weight sum IS
-    the normalisation across contributing cells and the renormalisation over survivors
-    after NaN exclusion. Works identically for 1-D (flightline column) and 2-D (layer
-    table) accumulators.
+    The ONE uniform **signed-log-magnitude geometric mean** — no column-type
+    metadata, no model-vs-data split. Per (sounding × column), over the contributors
+    already reduced into these accumulators (non-finite / no-data dropped at
+    accumulate time):
+
+    * **If any finite nonzero contributor remains** (``POS + NEG > 0``) → blend those,
+      dropping the exact zeros:
+
+      - **same sign** → ``sign · exp(Σ w·ln|v| / Σ w)``, the signed geometric mean,
+        with ``sign`` the common sign and the weight sum taken over exactly the kept
+        nonzero contributors. Reciprocal-invariant (ρ↔σ); for an all-positive column
+        this is the plain log-linear weighted mean, the right space for geophysical
+        quantities spanning orders of magnitude.
+      - **mixed signs** (``POS > 0`` and ``NEG > 0`` in the same cell) → ``NaN``
+        (no meaningful magnitude mean across a sign change).
+
+    * **Else** (no finite nonzero contributor) → ``0`` if any contributor was exactly
+      ``0`` (a real measured zero, which neither collapses nor NaN-poisons the mean),
+      otherwise ``NaN`` (every contributor was no-data).
+
+    Dividing by ``WNZ`` IS the normalisation across contributing cells and the
+    renormalisation over the surviving nonzero contributors. Works identically for
+    1-D (flightline column) and 2-D (layer table) accumulators.
     """
-    has = CNT > 0
-    use_log = has & (NONPOS == 0)
-    use_lin = has & (NONPOS > 0)
-    out = np.full(W.shape, np.nan)
+    has_nz = (POS + NEG) > 0
+    mixed = has_nz & (POS > 0) & (NEG > 0)
+    sign = np.where(NEG > 0, -1.0, 1.0)
+    # Branch for cells with no finite nonzero contributor: a real 0 → 0, else NaN.
+    out = np.where(ZERO > 0, 0.0, np.nan)
     with np.errstate(divide="ignore", invalid="ignore"):
-        out[use_log] = np.exp(WLOGV[use_log] / W[use_log])
-        out[use_lin] = WV[use_lin] / W[use_lin]
+        mag = np.exp(WLOGABS / WNZ)
+    out = np.where(has_nz, sign * mag, out)
+    out = np.where(mixed, np.nan, out)
     return out
 
 
@@ -120,9 +134,9 @@ class Join:
                 "line-partitioned dataset — the whole-survey file needed to "
                 "export or to feed a non-fragmented whole-survey process. "
                 "Non-overlapping line parts are concatenated unchanged; overlapping "
-                "grid cells (from grid-split) are blended by a log-linear weighted "
-                "average of the duplicated soundings. Either way the output is a "
-                "rooted, line-partitioned survey."),
+                "grid cells (from grid-split) are blended by a signed-log-magnitude "
+                "geometric mean of the duplicated soundings. Either way the output is "
+                "a rooted, line-partitioned survey."),
             "properties": {
                 "input_data": {
                     "type": "string",
@@ -277,36 +291,46 @@ class Join:
     def _accumulate(acc, rows, v, w):
         """Scatter-add one cell's contributions for one column/layer-table into ``acc``.
 
-        ``acc`` is ``(W, WV, WLOGV, CNT, NONPOS)`` of output-sized arrays (1-D for a
+        ``acc`` is ``(WNZ, WLOGABS, POS, NEG, ZERO)`` of output-sized arrays (1-D for a
         flightlines column, 2-D ``(n, L)`` for a layer table); ``v`` is this cell's
         values (``(m,)`` or ``(m, L)``), ``w`` its per-sounding weights ``(m,)``,
-        ``rows`` the soundings' global row indices. For the log-linear average we
-        accumulate, over the FINITE contributors, the weight sum ``W`` and
-        ``WV = Σ w·v`` (linear fallback), and over the strictly-POSITIVE contributors
-        ``WLOGV = Σ w·log v``; ``CNT`` counts finite contributors and ``NONPOS`` counts
-        finite-but-non-positive ones. A non-finite (NaN/inf) contributor is excluded
-        from every sum, so weights renormalise over the survivors automatically
-        (join.md "always blend / NaN"). Non-positive (≤0) values, where ``log`` is
-        undefined, are kept for the linear fallback but excluded from ``WLOGV`` and
-        flagged in ``NONPOS`` (see :func:`_finalize`).
+        ``rows`` the soundings' global row indices.
+
+        Per the uniform signed-log-magnitude rule (join.md), each contributor is
+        classified once and added to the accumulators the finalizer needs:
+
+        * **non-finite** (NaN/inf) → no-data, dropped from every accumulator (so the
+          weights renormalise over the survivors automatically).
+        * **exactly zero** → counted in ``ZERO`` only; a real measured zero that
+          neither collapses nor NaN-poisons the geometric mean (it is only used when
+          no nonzero contributor survives).
+        * **finite nonzero** → adds its weight to ``WNZ`` and ``w·ln|v|`` to
+          ``WLOGABS`` (the magnitude of the geometric mean), and is counted in ``POS``
+          or ``NEG`` by its sign so the finalizer can pick the common sign and detect a
+          mixed-sign cell.
         """
-        W, WV, WLOGV, CNT, NONPOS = acc
+        WNZ, WLOGABS, POS, NEG, ZERO = acc
         finite = np.isfinite(v)
-        pos = finite & (v > 0)
-        nonpos = finite & (v <= 0)
+        nz = finite & (v != 0)
+        pos = nz & (v > 0)
+        neg = nz & (v < 0)
+        zero = finite & (v == 0)
+        # ln|v| only for the nonzero contributors; 1.0 (→ ln = 0) elsewhere so the
+        # masked add contributes nothing and never evaluates log(0).
+        logabs = np.log(np.where(nz, np.abs(v), 1.0))
         if v.ndim == 1:
-            np.add.at(W, rows[finite], w[finite])
-            np.add.at(WV, rows[finite], (w * v)[finite])
-            np.add.at(WLOGV, rows[pos], (w * np.log(np.where(pos, v, 1.0)))[pos])
-            np.add.at(CNT, rows[finite], 1.0)
-            np.add.at(NONPOS, rows[nonpos], 1.0)
+            np.add.at(WNZ, rows[nz], w[nz])
+            np.add.at(WLOGABS, rows[nz], (w * logabs)[nz])
+            np.add.at(POS, rows[pos], 1.0)
+            np.add.at(NEG, rows[neg], 1.0)
+            np.add.at(ZERO, rows[zero], 1.0)
         else:
             wmat = w[:, None]
-            np.add.at(W, rows, np.where(finite, wmat, 0.0))
-            np.add.at(WV, rows, np.where(finite, wmat * v, 0.0))
-            np.add.at(WLOGV, rows, np.where(pos, wmat * np.log(np.where(pos, v, 1.0)), 0.0))
-            np.add.at(CNT, rows, finite.astype(float))
-            np.add.at(NONPOS, rows, nonpos.astype(float))
+            np.add.at(WNZ, rows, np.where(nz, wmat, 0.0))
+            np.add.at(WLOGABS, rows, np.where(nz, wmat * logabs, 0.0))
+            np.add.at(POS, rows, pos.astype(float))
+            np.add.at(NEG, rows, neg.astype(float))
+            np.add.at(ZERO, rows, zero.astype(float))
 
     @classmethod
     def _run_blend(cls, parts, mime_type,
@@ -314,8 +338,8 @@ class Join:
         """Blend overlapping gridded cell parts into one whole, line-partitioned survey.
 
         Gather every cell's row for each ``(line_id, xdist)`` sounding, take the
-        **separable-bilinear, NaN-renormalised, log-linear weighted average** of every
-        column across the contributing cells (join.md), assemble ONE whole
+        **separable-bilinear, NaN-renormalised, signed-log-magnitude geometric mean**
+        of every column across the contributing cells (join.md), assemble ONE whole
         ``libaarhusxyz.XYZ`` and write it through the ordinary rooted, line-partitioned
         ``DatasetWriter.write()`` — the same output shape as the concat path (06), so
         the grid partitioning is purely an inversion-compute detour.
@@ -376,7 +400,7 @@ class Join:
 
             # ── accumulators (output-sized) ──
             def acc1d():
-                return [np.zeros(n) for _ in range(5)]   # W, WV, WLOGV, CNT, NONPOS
+                return [np.zeros(n) for _ in range(5)]   # WNZ, WLOGABS, POS, NEG, ZERO
 
             def acc2d(L):
                 return [np.zeros((n, L)) for _ in range(5)]
