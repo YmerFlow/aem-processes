@@ -8,6 +8,7 @@ import json
 
 import numpy as np
 import pandas as pd
+import pytest
 from libaarhusxyz import GEX, XYZ
 
 from aem_processes.dataset_utils import write_dataset
@@ -69,3 +70,43 @@ def test_a_resistivity_model_is_written_with_3d_forms(tmp_path, capsys):
     for files in write(model_shaped(), tmp_path):
         assert THREE_D <= files
     assert "Warning" not in capsys.readouterr().out
+
+
+# --------------------------------------------------------------------------- fan-out store write
+# Pass A (docs/plans/parallelization-cleanup.md §1): a fan-out write lands in the content-addressed
+# store fragments/{hash}/{batch_id}/… (deviation 1), writes NO per-part .index.json marker
+# (deviation 5 — the runner writes the single fragments/{hash}/info.json), and RETURNS the one-part
+# manifest slice for the runner to fold into that marker.
+
+def test_fan_out_write_lands_in_store_and_returns_slice(tmp_path):
+    xyz = data_shaped().split_by_line()[100101]  # one line's data, as the pod would receive it
+    xyz.normalize(naming_standard="alc")
+    fragment_outputs = {}
+    dataset_id = write_dataset(
+        xyz, GEX({"General": {}}), "processed", "proc", "7",
+        f"file://{tmp_path}", {"auto_mkdir": True},
+        part="L100101", fragment_hash="abc123", batch_id="batch-xyz",
+        fragment_outputs=fragment_outputs)
+
+    # (1) data files live under fragments/{hash}/{batch_id}/{dataset_id}/parts/, NOT processes/…
+    store_dir = tmp_path / "fragments" / "abc123" / "batch-xyz" / dataset_id / "parts"
+    assert (store_dir / "L100101.msgpack").exists()
+    assert not (tmp_path / "processes").exists()
+    # (5) no .index.json marker anywhere — the runner owns the single commit marker
+    assert not list(tmp_path.rglob("*.index.json"))
+
+    # the returned slice is the one-part manifest the runner folds into fragments/{hash}/info.json
+    slice_ = fragment_outputs["processed"]
+    assert slice_["id"] == dataset_id and slice_["dataset_name"] == "processed"
+    assert set(slice_["parts"]) == {"L100101"}
+    primary = slice_["parts"]["L100101"]["files"][slice_["mime_type"]]
+    assert "/fragments/abc123/batch-xyz/" in primary
+
+
+def test_fan_out_write_requires_store_coordinates():
+    """A fan-out write without fragment_hash/batch_id is a programming error — the pod can only
+    write under its fragment's store dir, so there is nowhere else for part files to go."""
+    xyz = data_shaped()
+    with pytest.raises(ValueError):
+        write_dataset(xyz, GEX({"General": {}}), "processed", "proc", "7",
+                      "file:///tmp/x", {"auto_mkdir": True}, part="L1")

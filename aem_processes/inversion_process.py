@@ -9,7 +9,7 @@ import swaggerspect
 import simpeg
 import simpeg.directives
 from .utils import get_entry_points, load_system, localize_urls
-from .dataset_utils import write_dataset
+from .dataset_utils import write_dataset, dataset_output_prefix
 from .directives import ReportingDirective, SaveOutputEveryIteration
 import swaggerspect.validate
 import copy
@@ -106,6 +106,14 @@ class Inversion:
         part_path = storage_context.get("part_path")
         part = (part_path.split("/", 1)[1]
                 if part_path and part_path != "root" and "/" in part_path else None)
+        # Fan-out store coordinates (plan 05 / cleanup §1): the fragment's content key and the
+        # batch UUID locate this run's output under the content-addressed store
+        # (fragments/{hash}/{batch_id}/…), and `fragment_outputs` is the dict the runner collects
+        # each output's one-part manifest slice into, to write the single fragments/{hash}/info.json
+        # commit marker. None in the whole-dataset case.
+        fragment_hash = storage_context.get("fragment_hash")
+        batch_id = storage_context.get("batch_id")
+        fragment_outputs = storage_context.get("fragment_outputs")
 
         # Get input dataset URL
         input_data_url = kwargs.get('input_data')
@@ -249,8 +257,11 @@ class Inversion:
                             storage_kwargs,
                             part=part,
                             gridding=gridding,
+                            fragment_hash=fragment_hash,
+                            batch_id=batch_id,
+                            fragment_outputs=fragment_outputs,
                         )
-                        outputs[name] = f"{storage_base}/processes/{process_id}/{process_version}/datasets/{dataset_id}/{leaf}"
+                        outputs[name] = f"{dataset_output_prefix(storage_base, process_id, process_version, dataset_id, fragment_hash=fragment_hash, batch_id=batch_id)}/{leaf}"
 
                 # Write iteration datasets if save_iterations was enabled
                 for iter_data in iteration_datasets:
@@ -269,8 +280,11 @@ class Inversion:
                         storage_kwargs,
                         part=part,
                         gridding=gridding,
+                        fragment_hash=fragment_hash,
+                        batch_id=batch_id,
+                        fragment_outputs=fragment_outputs,
                     )
-                    outputs[model_name] = f"{storage_base}/processes/{process_id}/{process_version}/datasets/{model_id}/{leaf}"
+                    outputs[model_name] = f"{dataset_output_prefix(storage_base, process_id, process_version, model_id, fragment_hash=fragment_hash, batch_id=batch_id)}/{leaf}"
 
                     # Write synthetic
                     synthetic_name = f"intermediate_{iter_num}_synthetic"
@@ -285,8 +299,11 @@ class Inversion:
                         storage_kwargs,
                         part=part,
                         gridding=gridding,
+                        fragment_hash=fragment_hash,
+                        batch_id=batch_id,
+                        fragment_outputs=fragment_outputs,
                     )
-                    outputs[synthetic_name] = f"{storage_base}/processes/{process_id}/{process_version}/datasets/{synthetic_id}/{leaf}"
+                    outputs[synthetic_name] = f"{dataset_output_prefix(storage_base, process_id, process_version, synthetic_id, fragment_hash=fragment_hash, batch_id=batch_id)}/{leaf}"
 
                 # Write monitor info if available. In fan-out, suffix the file with
                 # the cell slug so parallel cell fragments (04) each write their own

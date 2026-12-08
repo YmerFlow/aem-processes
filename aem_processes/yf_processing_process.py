@@ -34,7 +34,7 @@ import typing
 import fsspec
 import swaggerspect
 
-from .dataset_utils import write_dataset
+from .dataset_utils import write_dataset, dataset_output_prefix
 from .utils import localize_urls
 
 XYZ_MIME = "text/x-aarhusxyz"
@@ -332,6 +332,10 @@ def _save_point_writer(storage_context, part=None):
     process_version = storage_context["version"]
     storage_base = storage_context["storage_base"]
     storage_kwargs = storage_context["storage_kwargs"]
+    # Fan-out store coordinates (cleanup §1): None in the whole-dataset case.
+    fragment_hash = storage_context.get("fragment_hash")
+    batch_id = storage_context.get("batch_id")
+    fragment_outputs = storage_context.get("fragment_outputs")
 
     def write_output(name, dataset):
         print(f"Writing save point {name!r}...")
@@ -344,10 +348,12 @@ def _save_point_writer(storage_context, part=None):
             storage_base,
             storage_kwargs,
             part=part,
+            fragment_hash=fragment_hash,
+            batch_id=batch_id,
+            fragment_outputs=fragment_outputs,
         )
         leaf = f"parts/{part}.msgpack" if part is not None else "root.msgpack"
-        return (f"{storage_base}/processes/{process_id}/{process_version}"
-                f"/datasets/{dataset_id}/{leaf}")
+        return (f"{dataset_output_prefix(storage_base, process_id, process_version, dataset_id, fragment_hash=fragment_hash, batch_id=batch_id)}/{leaf}")
 
     return write_output
 
@@ -417,6 +423,12 @@ class _PipelineProcess:
         # written whole with a root, exactly as before. See the plan (03).
         part_path = storage_context.get("part_path")
         part = part_path.split("/", 1)[1] if part_path and part_path != "root" and "/" in part_path else None
+        # Fan-out store coordinates (cleanup §1): the content key + batch UUID that place this run's
+        # output in the content-addressed store, and the dict the runner collects slices into for the
+        # single fragments/{hash}/info.json commit marker. None in the whole-dataset case.
+        fragment_hash = storage_context.get("fragment_hash")
+        batch_id = storage_context.get("batch_id")
+        fragment_outputs = storage_context.get("fragment_outputs")
 
         input_data = kwargs.get("input_data")
         steps = kwargs.get("steps") or []
@@ -488,10 +500,13 @@ class _PipelineProcess:
             storage_kwargs,
             extra_files={REPORT_MIME: ("report.json", report_json)},
             part=part,
+            fragment_hash=fragment_hash,
+            batch_id=batch_id,
+            fragment_outputs=fragment_outputs,
         )
         leaf = f"parts/{part}.msgpack" if part is not None else "root.msgpack"
         outputs[cls.output_name] = (
-            f"{storage_base}/processes/{process_id}/{process_version}/datasets/{dataset_id}/{leaf}"
+            f"{dataset_output_prefix(storage_base, process_id, process_version, dataset_id, fragment_hash=fragment_hash, batch_id=batch_id)}/{leaf}"
         )
         print(f"{cls.title} complete")
         return {"status": "success", "outputs": outputs}

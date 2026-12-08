@@ -35,6 +35,28 @@ def fragment_dataset_id(process_id, process_version, dataset_name):
     return str(uuid.uuid5(_FRAGMENT_DATASET_NS,
                           f"{process_id}/{process_version}/{dataset_name}"))
 
+
+def dataset_output_prefix(storage_base, process_id, process_version, dataset_id,
+                          *, fragment_hash=None, batch_id=None):
+    """Where a dataset's files are written, for both the whole-dataset and fan-out cases.
+
+    - **Fan-out** (``fragment_hash`` + ``batch_id`` given): the content-addressed fragment
+      store, ``fragments/{hash}/{batch_id}/{dataset_id}`` — one attempt dir per batch, under
+      the fragment's content-key path (see
+      docs/plans/parallelization/architecture/fragment-store.md "On-disk layout"). The
+      ``{dataset_id}`` level namespaces the (possibly several) output datasets one fragment
+      produces so their part files never collide; it deliberately carries NO ``/datasets/``
+      path segment, so ``Dataset._derive_info_url`` (which keys off ``/datasets/{id}/``) does
+      not mistake a store URL for the version manifest — the version's ``info.json`` lives
+      under ``processes/…/datasets/{id}/`` and LINKS to these store URLs.
+    - **Whole-dataset** (no ``fragment_hash``): the version-local dataset dir, unchanged —
+      ``processes/{process_id}/{process_version}/datasets/{dataset_id}``.
+    """
+    if fragment_hash and batch_id:
+        return f"{storage_base}/fragments/{fragment_hash}/{batch_id}/{dataset_id}"
+    return (f"{storage_base}/processes/{process_id}/{process_version}"
+            f"/datasets/{dataset_id}")
+
 # The distinct main mime type for an xyz DIFF (a sparse in-use edit set), the third
 # sibling of the two dataset msgpack mimes assigned below (…-model-msgpack /
 # …-data-msgpack). Introduced by subplan 09 so a manual-edit "parts dataset" — one diff
@@ -67,7 +89,8 @@ class DatasetWriter:
     """
 
     def __init__(self, xyz, gex, dataset_name, process_id, process_version,
-                 storage_base, storage_kwargs, extra_files=None, dataset_id=None):
+                 storage_base, storage_kwargs, extra_files=None, dataset_id=None,
+                 fragment_hash=None, batch_id=None):
         """
         Args:
             xyz: libaarhusxyz.XYZ instance (normalized before calling).
@@ -83,6 +106,13 @@ class DatasetWriter:
                 (the whole-dataset case). Fan-out passes a deterministic id
                 (fragment_dataset_id) so every fragment of one output writes into
                 the same dataset dir.
+            fragment_hash, batch_id: Fan-out only — the fragment's content key and
+                the batch's UUID. When given, this dataset's files are written into
+                the content-addressed store at ``fragments/{hash}/{batch_id}/…``
+                instead of the version-local dir (see :func:`dataset_output_prefix`
+                and fragment-store.md). The pod's credential can only write under
+                ``fragments/{hash}/`` in fan-out mode, so the store path is mandatory
+                there, not optional.
         """
         self.xyz = xyz
         self.gex = gex
@@ -90,9 +120,9 @@ class DatasetWriter:
         self.storage_kwargs = storage_kwargs
         self.extra_files = extra_files or {}
         self.dataset_id = dataset_id or str(uuid.uuid4())
-        self.prefix = (
-            f"{storage_base}/processes/{process_id}/{process_version}"
-            f"/datasets/{self.dataset_id}")
+        self.prefix = dataset_output_prefix(
+            storage_base, process_id, process_version, self.dataset_id,
+            fragment_hash=fragment_hash, batch_id=batch_id)
         # Three-way msgpack media type, decided solely by the presence of a
         # resistivity layer keyed "rho" (the runner's libaarhusxyz ALC key):
         #   - has "rho"  → resistivity-model mime (…-model-msgpack)
@@ -281,22 +311,28 @@ class DatasetWriter:
 
     # ── per-part fragment write + marker (fan-out) ─────────────────────────────
     def write_part_fragment(self, fline_str, extra_files=None, gridding=None):
-        """Write ONE part of this output and its atomic ``index.json`` marker.
+        """Write ONE part of this output into the fragment store and RETURN its
+        one-part manifest slice.
 
         The fan-out counterpart of :meth:`write`. ``self.xyz`` is the single
         part's data (the pod ran the process on one input part); this writes that
-        part's ``parts/<slug>.*`` files and, LAST and ATOMICALLY, the per-part
-        ``parts/<slug>.index.json`` marker. It writes **no root** — the output is
-        rootless; the backend merges the markers of all fragments into the
-        dataset's canonical ``info.json`` (see
-        docs/plans/parallelization/architecture/version-fragments.md "Output
-        layout and assembly").
+        part's ``parts/<slug>.*`` files under ``fragments/{hash}/{batch_id}/…`` (the
+        store prefix set in ``__init__``). It writes **no root** and — crucially — it
+        writes **no marker of its own**. A fragment produces several output datasets
+        but has exactly ONE content-key dir and ONE commit marker
+        (``fragments/{hash}/info.json``), so the marker spanning all outputs is
+        written ONCE by the runner, last and atomically, after every output's part
+        files are durable (see fragment-store.md "On-disk layout" and
+        docs/plans/parallelization-cleanup.md §1). This method therefore only
+        returns the slice; the runner collects one per output into that single
+        marker.
 
-        The marker carries this dataset's metadata scalars (``id``, ``mime_type``,
-        ``dataset_name`` — written by the process, identical across all fragments
-        of one output) and exactly this part's ``files`` entry; the backend copies
-        them verbatim and knows nothing process-specific. ``extra_files`` (e.g. a
-        per-part run report) are written beside the part and folded into its files.
+        The returned slice carries this dataset's metadata scalars (``id``,
+        ``mime_type``, ``dataset_name`` — written by the process, identical across
+        all fragments of one output) and exactly this part's ``files`` entry (whose
+        URLs point at the just-written store files). The backend copies it verbatim
+        and knows nothing process-specific. ``extra_files`` (e.g. a per-part run
+        report) are written beside the part and folded into its files.
 
         ``gridding`` (plan 08): when the input part carried a ``gridding`` block
         (a grid cell — ``{"bbox": [x0,y0,x1,y1], "margin": d}``), a fragmentable
@@ -308,7 +344,8 @@ class DatasetWriter:
         separable-bilinear blend weights (join.md). Absent (line-partitioned
         input) → no ``gridding`` key → downstream join concatenates (plan 06).
 
-        Returns the part's primary (msgpack) data-file URL.
+        Returns the one-part manifest slice dict
+        ``{id, mime_type, dataset_name, parts: {slug: {files[, gridding]}}}``.
         """
         files = self.write_part(fline_str, self.xyz)
 
@@ -323,17 +360,12 @@ class DatasetWriter:
         part_entry = {"files": files}
         if gridding is not None:
             part_entry["gridding"] = gridding
-        marker = {
+        return {
             "id": self.dataset_id,
             "mime_type": self.msgpack_mime,
             "dataset_name": self.dataset_name,
             "parts": {fline_str: part_entry},
         }
-        # The commit marker for this part: written LAST (after every part file is
-        # durably written) and ATOMICALLY (temp-then-rename), so a crash can only
-        # ever drop it, never leave a half-written one the backend would merge.
-        self._write_json_atomic(f"{d}/{fline_str}.index.json", marker)
-        return files.get(self.msgpack_mime)
 
     # ── gridded (overlapping, rootless) write ──────────────────────────────────
     def write_gridded(self, cells):
@@ -366,49 +398,48 @@ class DatasetWriter:
         self.write_info({}, parts)  # files={} → rootless, parts-only
         return self.dataset_id
 
-    def _write_json_atomic(self, url, obj):
-        """Write JSON to ``url`` as a SINGLE direct write (no temp+rename).
-
-        On an object store a single ``PutObject`` is already atomic — the object is
-        invisible until fully written, so a crash leaves the marker absent (→ the
-        backend derives the fragment FAILED), never partial. A temp-then-``fs.mv`` is
-        both unnecessary AND forbidden here: ``mv`` is copy(HeadObject+CopyObject)
-        +delete, but the pod's storage credential is write-scoped (PutObject only —
-        it reads inputs through the backend HTTP proxy, not S3), so copy/head 403s.
-        Markers are tiny → single-part upload → atomic. See
-        docs/plans/parallelization/architecture/fragment-store.md
-        ("Why not move-at-commit").
-        """
-        with self._open(url) as f:
-            json.dump(obj, f, indent=2)
-
 
 def write_dataset(xyz, gex, dataset_name, process_id, process_version,
                   storage_base, storage_kwargs, extra_files=None, part=None,
-                  gridding=None):
+                  gridding=None, fragment_hash=None, batch_id=None,
+                  fragment_outputs=None):
     """Write a dataset to storage with all supported formats and flight line
     parts. Thin wrapper over DatasetWriter; returns the dataset id (UUID str).
 
     The xyz object must be normalized before calling this function.
 
     When ``part`` is given (a part slug, the fan-out case), ``xyz`` is that one
-    part's data and this writes only ``parts/<slug>.*`` + its atomic marker, with
-    **no root** — using the deterministic :func:`fragment_dataset_id` so every
-    fragment of this output (same ``dataset_name``) shares one dataset dir. When
-    ``part`` is None (the whole-dataset case) this is unchanged: root + every part
-    + a complete ``info.json``, under a fresh random id.
+    part's data and this writes only ``parts/<slug>.*`` into the content-addressed
+    fragment store (``fragments/{fragment_hash}/{batch_id}/{id}/…``), with **no
+    root** and **no marker** — using the deterministic :func:`fragment_dataset_id`
+    so every fragment of this output (same ``dataset_name``) shares one dataset id.
+    ``fragment_hash`` and ``batch_id`` are REQUIRED in this case (the pod can only
+    write under its fragment's store dir). The one-part manifest slice is recorded
+    into ``fragment_outputs[dataset_name]`` (a dict the runner hands in via the
+    ``storage_context``) so the runner can write the single per-fragment commit
+    marker ``fragments/{hash}/info.json`` spanning every output. When ``part`` is
+    None (the whole-dataset case) this is unchanged: root + every part + a complete
+    ``info.json`` under a fresh random id, in the version-local dir.
 
     ``gridding`` (plan 08, fan-out only): the input cell part's ``gridding`` block
-    to carry through into this output part's marker, so blend-join can read it from
+    to carry through into this output part's slice, so blend-join can read it from
     the output manifest (see :meth:`DatasetWriter.write_part_fragment`). None for a
     line-partitioned (non-gridded) input.
     """
     if part is not None:
+        if not (fragment_hash and batch_id):
+            raise ValueError(
+                "fan-out write_dataset (part given) requires fragment_hash and batch_id — "
+                "the fragment's content key and its batch UUID, so output files land in the "
+                "content-addressed store fragments/{hash}/{batch_id}/ the pod is scoped to write")
         writer = DatasetWriter(
             xyz, gex, dataset_name, process_id, process_version,
             storage_base, storage_kwargs,
-            dataset_id=fragment_dataset_id(process_id, process_version, dataset_name))
-        writer.write_part_fragment(part, extra_files=extra_files, gridding=gridding)
+            dataset_id=fragment_dataset_id(process_id, process_version, dataset_name),
+            fragment_hash=fragment_hash, batch_id=batch_id)
+        slice_ = writer.write_part_fragment(part, extra_files=extra_files, gridding=gridding)
+        if fragment_outputs is not None:
+            fragment_outputs[dataset_name] = slice_
         return writer.dataset_id
     return DatasetWriter(
         xyz, gex, dataset_name, process_id, process_version,
