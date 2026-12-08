@@ -22,18 +22,21 @@ except ImportError:
 class Inversion:
     """Run 3D electromagnetic inversions (TEM data)."""
 
-    # Fan-out capability (docs/plans/parallelization/03 + 08). "per_part" makes the
-    # coordinator fan a version out into one run() per input part: fed a GRIDDED input
-    # (grid-split's overlapping cells, plan 07) it runs one fragment per cell — the
-    # spatially-constrained inversion (SCI) flow, cells run in parallel (04) and reused
-    # per-cell on re-run (05); fed a line-partitioned input it runs one per flightline;
-    # fed a single-flightline / line-less (rooted, part-less) input it runs once, whole,
-    # writing a root exactly as before. Split/merge are OPAQUE to the inversion type
-    # (SCI vs LCI etc.): fragmentation only repartitions the soundings, it never branches
-    # on what the inversion computes (plan 08 decision 5). There is NO new inversion
-    # mechanic here — this is purely the generic parts-mode capability whose parts happen
-    # to be cells instead of flightlines.
-    fragmentable = "per_part"
+    # Fan-out capability (docs/plans/parallelization/03 §1 + 08; cleanup plan §2.1).
+    # "either" means the whole-vs-per-part choice is a per-run process parameter
+    # (`per_part`, below) whose DEFAULT is WHOLE — an existing inversion stays a single
+    # whole-survey job (one root fragment, run() once, writing a root exactly as before)
+    # unless the user opts into per-flightline fan-out. The ONE exception is driven by
+    # the input shape, not the parameter: fed a GRIDDED input (grid-split's overlapping
+    # cells carrying a per-part `gridding.bbox`, plan 07) the coordinator ALWAYS fans out
+    # one fragment per cell regardless of the default — the spatially-constrained
+    # inversion (SCI) flow, cells run in parallel (04) and reused per-cell on re-run (05);
+    # see backend _should_fan_out. Split/merge are OPAQUE to the inversion type (SCI vs
+    # LCI etc.): fragmentation only repartitions the soundings, it never branches on what
+    # the inversion computes (plan 08 decision 5). There is NO new inversion mechanic
+    # here — this is purely the generic either/parts-mode capability whose parts happen to
+    # be cells (gridded) or flightlines.
+    fragmentable = "either"
 
     @classmethod
     def system_schema(cls):
@@ -68,11 +71,29 @@ class Inversion:
                     "type": "boolean",
                     "default": False,
                     "description": "Save intermediate models and synthetic data for every inversion iteration"
+                },
+                # Per-run fan-out mode for the `either` capability (cleanup plan §2.1).
+                # DEFAULT False ⟹ one whole-survey inversion (today's behaviour). True ⟹
+                # fan out one inversion per input flightline part. This only affects
+                # line-partitioned input: a GRIDDED input (grid-split cells) always fans
+                # out per cell regardless (the SCI flow), decided by the coordinator from
+                # the input manifest, not this flag. Lives in the params (hence the
+                # content key), NOT the resource panel — it changes how many fragments
+                # exist, which is a process-spec choice, not a concurrency knob.
+                "per_part": {
+                    "type": "boolean",
+                    "default": False,
+                    "title": "Invert each flightline separately",
+                    "description": "Run a separate inversion per flightline (fan-out) "
+                                   "instead of one whole-survey inversion. Gridded input "
+                                   "(from grid-split) always inverts per cell regardless."
                 }
             },
             "required": ["input_data", "system"],
-            # Surfaced to the backend coordinator so it fans this type out per input
-            # part (plan 03/08). See the ``fragmentable`` class attribute above.
+            # Surfaced to the backend coordinator: "either" ⟹ the per-run `per_part`
+            # param (default whole) decides line-partitioned fan-out, gridded input fans
+            # out per cell regardless (plan 03/08, cleanup §2.1). See the ``fragmentable``
+            # class attribute above and backend ``_should_fan_out``.
             "x-fragmentable": cls.fragmentable,
         }
 
