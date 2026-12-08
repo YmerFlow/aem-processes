@@ -31,7 +31,7 @@ setup(
             "emeraldprocessing @ git+https://github.com/YmerFlow/emerald-processing-em.git",
             "simpeg @ git+https://github.com/YmerFlow/simpeg.git@ymerflow-master",
             "meerkat-monitor>=0.2",
-            "ymerflow-processing @ git+https://github.com/YmerFlow/ymerflow-processing.git@v0.4.3",
+            "ymerflow-processing @ git+https://github.com/YmerFlow/ymerflow-processing.git@parallelization",
         ]
     },
     entry_points={
