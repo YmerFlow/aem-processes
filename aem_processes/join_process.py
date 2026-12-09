@@ -27,7 +27,7 @@ the manifest alone — plan 08 decision 1):
   concat path.
 
 ``join`` is a **whole-survey process** — it reads all parts — so it is **not
-fragmentable** (``x-fragmentable: "whole"``): the coordinator runs it as one
+fragmentable** (``x-fragmentable: "never"``): the coordinator runs it as one
 single-fragment whole-dataset job (``part_path`` is ``None``), the existing
 non-fan-out path. A dataset input is referenced by its ``info.json`` manifest URL
 (rootless-datasets.md "The url field"), which for a whole run arrives in
@@ -153,7 +153,7 @@ class Join:
             },
             "required": ["input_data"],
             # Whole-survey: reads all parts, never fans out (plan 06).
-            "x-fragmentable": "whole",
+            "x-fragmentable": "never",
         }
 
     @classmethod

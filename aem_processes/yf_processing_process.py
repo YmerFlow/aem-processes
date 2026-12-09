@@ -368,13 +368,17 @@ class _PipelineProcess:
     output_name = ""  # name of the output dataset
     title = ""
     description = ""
-    # Fan-out capability (docs/plans/parallelization/03), surfaced to the backend
-    # coordinator via schema()'s "x-fragmentable". Default "whole" (today's
-    # behaviour: one run on the whole dataset, writing a root); a subclass whose
-    # work maps cleanly per flightline sets "per_part" and the coordinator fans the
-    # version out into one run() per input part. An input with no parts (a single-
-    # flightline / line-less dataset) still yields one whole run, with no special case.
-    fragmentable = "whole"
+    # Fan-out capability (docs/plans/parallelization-fanout-mode.md), surfaced to the
+    # backend coordinator via schema()'s "x-fragmentable". Default "never" (today's
+    # behaviour: one run on the whole dataset, writing a root); a subclass whose work maps
+    # cleanly per flightline sets "optional" and the user picks whole vs per-part via the
+    # generic fan-out control (initial state = `fragmentable_default`). An input with no
+    # parts (a single-flightline / line-less dataset) still yields one whole run, with no
+    # special case.
+    fragmentable = "never"
+    # Initial state of the generic fan-out control when `fragmentable == "optional"`
+    # (consulted by the coordinator/frontend as `x-fragmentable-default`): "whole" | "parts".
+    fragmentable_default = "whole"
 
     @classmethod
     def schema(cls):
@@ -401,8 +405,11 @@ class _PipelineProcess:
             "properties": properties,
             "required": ["input_data", "steps"],
             # Surfaced to the backend coordinator (via the baked process_schemas.json
-            # → environment.process_types) so it knows to fan this type out per part.
+            # → environment.process_types) so it knows whether/when to fan this type out
+            # per part. x-fragmentable-default is the initial fan-out control state for
+            # "optional" types (docs/plans/parallelization-fanout-mode.md §1-2).
             "x-fragmentable": cls.fragmentable,
+            "x-fragmentable-default": cls.fragmentable_default,
         }
 
     @classmethod
@@ -520,10 +527,13 @@ class YFProcessTEM(_PipelineProcess):
     runner = "ProcessingRunner"
     bundled = "standard-processing"
     output_name = "processed_data"
-    # The first fragmentable vehicle (plan 03, decision 3): processing maps cleanly
-    # per flightline, so a multi-line survey fans out into one run() per line and
-    # produces a rootless dataset; a single-line/line-less input runs whole as before.
-    fragmentable = "per_part"
+    # Processing maps cleanly per flightline (plan 03, decision 3). "optional" with a
+    # "parts" default preserves today's behaviour — a multi-line survey fans out into one
+    # run() per line and produces a rootless dataset — while letting the user opt out to a
+    # single whole-survey run (docs/plans/parallelization-fanout-mode.md). A single-line/
+    # line-less input runs whole regardless.
+    fragmentable = "optional"
+    fragmentable_default = "parts"
     title = "Process TEM (ymerflow-processing)"
     description = ("Apply a ymerflow-processing pipeline to an AEM dataset: corrections, a noise "
                    "model, uncertainties, culling and averaging. Opens with the standard "

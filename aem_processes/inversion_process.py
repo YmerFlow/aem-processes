@@ -22,21 +22,22 @@ except ImportError:
 class Inversion:
     """Run 3D electromagnetic inversions (TEM data)."""
 
-    # Fan-out capability (docs/plans/parallelization/03 §1 + 08; cleanup plan §2.1).
-    # "either" means the whole-vs-per-part choice is a per-run process parameter
-    # (`per_part`, below) whose DEFAULT is WHOLE — an existing inversion stays a single
-    # whole-survey job (one root fragment, run() once, writing a root exactly as before)
-    # unless the user opts into per-flightline fan-out. The ONE exception is driven by
-    # the input shape, not the parameter: fed a GRIDDED input (grid-split's overlapping
-    # cells carrying a per-part `gridding.bbox`, plan 07) the coordinator ALWAYS fans out
-    # one fragment per cell regardless of the default — the spatially-constrained
-    # inversion (SCI) flow, cells run in parallel (04) and reused per-cell on re-run (05);
-    # see backend _should_fan_out. Split/merge are OPAQUE to the inversion type (SCI vs
-    # LCI etc.): fragmentation only repartitions the soundings, it never branches on what
-    # the inversion computes (plan 08 decision 5). There is NO new inversion mechanic
-    # here — this is purely the generic either/parts-mode capability whose parts happen to
-    # be cells (gridded) or flightlines.
-    fragmentable = "either"
+    # Fan-out capability (docs/plans/parallelization-fanout-mode.md). "optional" means the
+    # whole-vs-per-part choice is a per-run PLATFORM field (ProcessVersion.fragmentable), NOT
+    # a schema parameter — the frontend renders one generic fan-out control in the execution
+    # area, and the backend coordinator reads the top-level field. The per-type DEFAULT is
+    # declared via `x-fragmentable-default` below ("whole"): an existing inversion stays a
+    # single whole-survey job (one root fragment, run() once, writing a root exactly as before)
+    # unless the user opts into per-part fan-out. Fed a GRIDDED input (grid-split's overlapping
+    # cells carrying a per-part `gridding.bbox`, plan 07) with fan-out ON, each fragment is one
+    # cell — the spatially-constrained inversion (SCI) flow, cells run in parallel (04) and
+    # reused per-cell on re-run (05). The coordinator no longer force-fans gridded input: the
+    # user's choice decides (parallelization-fanout-mode.md §4). Split/merge are OPAQUE to the
+    # inversion type (SCI vs LCI etc.): fragmentation only repartitions the soundings, it never
+    # branches on what the inversion computes (plan 08 decision 5). The class attr `fragmentable`
+    # (the CAPABILITY, baked into `x-fragmentable`) and the per-run ProcessVersion.fragmentable
+    # field (the CHOICE) are different things that happen to share the name.
+    fragmentable = "optional"
 
     @classmethod
     def system_schema(cls):
@@ -71,30 +72,17 @@ class Inversion:
                     "type": "boolean",
                     "default": False,
                     "description": "Save intermediate models and synthetic data for every inversion iteration"
-                },
-                # Per-run fan-out mode for the `either` capability (cleanup plan §2.1).
-                # DEFAULT False ⟹ one whole-survey inversion (today's behaviour). True ⟹
-                # fan out one inversion per input flightline part. This only affects
-                # line-partitioned input: a GRIDDED input (grid-split cells) always fans
-                # out per cell regardless (the SCI flow), decided by the coordinator from
-                # the input manifest, not this flag. Lives in the params (hence the
-                # content key), NOT the resource panel — it changes how many fragments
-                # exist, which is a process-spec choice, not a concurrency knob.
-                "per_part": {
-                    "type": "boolean",
-                    "default": False,
-                    "title": "Invert each flightline separately",
-                    "description": "Run a separate inversion per flightline (fan-out) "
-                                   "instead of one whole-survey inversion. Gridded input "
-                                   "(from grid-split) always inverts per cell regardless."
                 }
             },
             "required": ["input_data", "system"],
-            # Surfaced to the backend coordinator: "either" ⟹ the per-run `per_part`
-            # param (default whole) decides line-partitioned fan-out, gridded input fans
-            # out per cell regardless (plan 03/08, cleanup §2.1). See the ``fragmentable``
-            # class attribute above and backend ``_should_fan_out``.
+            # Surfaced to the backend coordinator (docs/plans/parallelization-fanout-mode.md):
+            # "optional" ⟹ the per-run top-level ProcessVersion.fragmentable field decides
+            # fan-out; x-fragmentable-default "whole" is the initial state when the caller omits
+            # the field (an existing inversion stays one whole-survey job). The fan-out choice is
+            # NOT a schema property — it is platform metadata, rendered by the generic fan-out
+            # control, not inside this param form. See the ``fragmentable`` class attribute above.
             "x-fragmentable": cls.fragmentable,
+            "x-fragmentable-default": "whole",
         }
 
     @classmethod

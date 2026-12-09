@@ -8,7 +8,7 @@ overlaps back into a whole survey. This module is the SPLIT only — no blend, n
 whole-survey reconstruction.
 
 Grid-split is a **whole-survey, non-fragmentable** process (``x-fragmentable:
-"whole"``): it must see every sounding's position to place it, so the coordinator
+"never"``): it must see every sounding's position to place it, so the coordinator
 runs it as a single whole-dataset job (one ``root`` fragment, ``part_path`` None),
 reading the whole input — all parts, if the input is itself rootless, via its
 ``info.json`` manifest (plan 03) — in a single pass. It writes many cell part files
@@ -126,7 +126,7 @@ class GridSplit:
             },
             "required": ["input_data", "cell_size", "margin"],
             # Whole-survey: must see every sounding's position, so it never fans out.
-            "x-fragmentable": "whole",
+            "x-fragmentable": "never",
         }
 
     @classmethod
